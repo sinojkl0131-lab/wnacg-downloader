@@ -305,20 +305,49 @@ def _parse_nhentai_api_payload(payload: object, fallback_title: str) -> tuple[st
         return None
     for key in ("result", "data", "gallery"):
         nested = payload.get(key)
-        if isinstance(nested, dict) and ("media_id" in nested or "images" in nested):
+        if isinstance(nested, dict) and ("media_id" in nested or "images" in nested or "pages" in nested):
             payload = nested
             break
+
     media_id = str(payload.get("media_id") or "")
-    images = payload.get("images")
-    if not media_id or not isinstance(images, dict):
-        return None
-    pages = images.get("pages")
-    if not isinstance(pages, list) or not pages:
-        return None
-    page_types = [str(page.get("t", "")) for page in pages if isinstance(page, dict)]
-    image_urls = _nhentai_image_urls(media_id, page_types)
+    image_urls: list[str] = []
+
+    # API v2：pages 在最上層，每頁有 path（例如 galleries/<media_id>/1.jpg），
+    # 圖片網址是 https://i.nhentai.net/<path>。gallery-dl 等專案也是這樣組。
+    pages = payload.get("pages")
+    if isinstance(pages, list) and pages:
+        for index, page in enumerate(pages, start=1):
+            if isinstance(page, dict):
+                path = str(page.get("path") or page.get("url") or page.get("src") or "").strip()
+                if path.startswith(("http://", "https://")):
+                    image_urls.append(path)
+                elif path:
+                    image_urls.append(f"https://i.nhentai.net/{path.lstrip('/')}")
+                elif media_id and page.get("t"):
+                    image_urls.extend(_nhentai_image_urls(media_id, [str(page["t"])]))
+                    # _nhentai_image_urls 從 1 開始編號，修正成目前頁碼。
+                    image_urls[-1] = re.sub(r"/\d+\.", f"/{index}.", image_urls[-1], count=1)
+            elif isinstance(page, str) and page.strip():
+                path = page.strip()
+                if path.startswith(("http://", "https://")):
+                    image_urls.append(path)
+                else:
+                    image_urls.append(f"https://i.nhentai.net/{path.lstrip('/')}")
+
+    # API v1：images.pages，每頁只有 t（圖片類型代碼）。
+    if not image_urls and media_id:
+        images = payload.get("images")
+        if isinstance(images, dict):
+            v1_pages = images.get("pages")
+            if isinstance(v1_pages, list) and v1_pages:
+                page_types = [
+                    str(page.get("t", "")) for page in v1_pages if isinstance(page, dict)
+                ]
+                image_urls = _nhentai_image_urls(media_id, page_types)
+
     if not image_urls:
         return None
+
     title_data = payload.get("title")
     title = ""
     if isinstance(title_data, dict):
@@ -351,8 +380,8 @@ def collect_nhentai(downloader: Downloader, album_url: str, log=print) -> tuple[
 
     if gallery_id != "unknown":
         for api_url in (
-            f"{origin}/api/gallery/{gallery_id}",
             f"{origin}/api/v2/galleries/{gallery_id}",
+            f"{origin}/api/gallery/{gallery_id}",
         ):
             try:
                 log(f"讀取 nhentai API：{api_url}")

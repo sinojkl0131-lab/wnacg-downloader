@@ -1,0 +1,417 @@
+#!/usr/bin/env python3
+"""
+紳士漫畫（wnacg）相簿下載工具
+
+只使用 Python 標準函式庫，不需要另外安裝套件。
+用法：
+    python wnacg_downloader.py "https://www.wnacg.com/photos-index-aid-412819.html"
+    python wnacg_downloader.py --zip "相簿網址"
+    python wnacg_downloader.py --list urls.txt
+
+不帶網址執行時，程式會請你貼上相簿網址。
+下載結果預設放在本程式旁邊的 downloads 資料夾。
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import html
+import mimetypes
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from html.parser import HTMLParser
+from pathlib import Path
+
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif"}
+SKIP_IMAGE_WORDS = (
+    "logo", "icon", "avatar", "banner", "advert", "ads", "loading",
+    "placeholder", "favicon", "button", "sprite", "qr", "wechat",
+)
+
+
+class PageParser(HTMLParser):
+    """收集頁面中的標題、連結與圖片。"""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.links: list[str] = []
+        self.images: list[dict[str, str]] = []
+        self.title_parts: list[str] = []
+        self.h2_parts: list[str] = []
+        self._in_title = False
+        self._in_h2 = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        data = {key.lower(): (value or "") for key, value in attrs}
+        if tag == "a" and data.get("href"):
+            self.links.append(html.unescape(data["href"].strip()))
+        elif tag == "img":
+            self.images.append(data)
+        elif tag == "title":
+            self._in_title = True
+        elif tag == "h2":
+            self._in_h2 = True
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "title":
+            self._in_title = False
+        elif tag == "h2":
+            self._in_h2 = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title:
+            self.title_parts.append(data)
+        if self._in_h2:
+            self.h2_parts.append(data)
+
+    @property
+    def title(self) -> str:
+        for parts in (self.h2_parts, self.title_parts):
+            text = " ".join("".join(parts).split()).strip()
+            if text:
+                return text
+        return ""
+
+
+class Downloader:
+    def __init__(self, cookie: str = "", delay: float = 0.2) -> None:
+        self.cookie = cookie.strip()
+        self.delay = max(0.0, delay)
+
+    def fetch(self, url: str, referer: str = "", retries: int = 3) -> tuple[bytes, str]:
+        last_error: Exception | None = None
+        for attempt in range(1, retries + 1):
+            request = urllib.request.Request(url)
+            request.add_header("User-Agent", USER_AGENT)
+            request.add_header("Accept", "text/html,application/xhtml+xml,image/*,*/*;q=0.8")
+            request.add_header("Accept-Language", "zh-TW,zh;q=0.9,en;q=0.7")
+            if referer:
+                request.add_header("Referer", referer)
+            if self.cookie:
+                request.add_header("Cookie", self.cookie)
+            try:
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    return response.read(), response.headers.get_content_type()
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                last_error = exc
+                if attempt < retries:
+                    time.sleep(min(2 ** attempt, 8))
+        raise RuntimeError(f"無法讀取 {url}：{last_error}")
+
+    def fetch_page(self, url: str, referer: str = "") -> tuple[PageParser, str]:
+        raw, _ = self.fetch(url, referer=referer)
+        text = decode_html(raw)
+        parser = PageParser()
+        parser.feed(text)
+        # 有些頁面會把圖片網址放在 script 裡，補抓一次。
+        for image_url in re.findall(
+            r"https?://[^\s\"'<>\\]+?\.(?:jpg|jpeg|png|webp|gif|bmp|avif)(?:\?[^\s\"'<>\\]*)?",
+            text,
+            flags=re.IGNORECASE,
+        ):
+            parser.images.append({"src": html.unescape(image_url)})
+        if self.delay:
+            time.sleep(self.delay)
+        return parser, text
+
+
+def decode_html(raw: bytes) -> str:
+    for encoding in ("utf-8", "gb18030", "big5"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def clean_title(title: str, fallback: str) -> str:
+    title = " ".join(html.unescape(title).split())
+    title = re.split(r"\s*[-_|]\s*(?:紳士漫畫|wnacg|WNACG).*$", title)[0].strip()
+    title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", title)
+    title = title.strip(" .")
+    return (title or fallback)[:120].strip(" .") or fallback
+
+
+def absolute_url(base: str, value: str) -> str:
+    value = value.strip()
+    if value.startswith("//"):
+        return urllib.parse.urljoin(base, value)
+    return urllib.parse.urljoin(base, value)
+
+
+def image_candidates(parser: PageParser, page_url: str) -> list[str]:
+    urls: list[str] = []
+    seen: set[str] = set()
+    for image in parser.images:
+        for attr in ("data-original", "data-src", "data-lazy-src", "src"):
+            value = image.get(attr, "").strip()
+            if not value or value.startswith("data:"):
+                continue
+            url = absolute_url(page_url, value)
+            path = urllib.parse.urlparse(url).path.lower()
+            if Path(path).suffix not in IMAGE_EXTENSIONS:
+                continue
+            if any(word in path for word in SKIP_IMAGE_WORDS):
+                continue
+            if url not in seen:
+                seen.add(url)
+                urls.append(url)
+            break
+    return urls
+
+
+def choose_main_image(parser: PageParser, page_url: str) -> str | None:
+    candidates = image_candidates(parser, page_url)
+    if not candidates:
+        return None
+
+    def score(url: str) -> tuple[int, int]:
+        lower = url.lower()
+        value = 0
+        if "/data/" in lower:
+            value += 50
+        if "thumb" in lower or "/t/" in lower:
+            value -= 40
+        if re.search(r"/\d{3,5}\.(?:jpg|jpeg|png|webp)$", lower):
+            value += 20
+        return value, len(url)
+
+    return max(candidates, key=score)
+
+
+def is_view_link(url: str) -> bool:
+    path = urllib.parse.urlparse(url).path.lower()
+    return bool(
+        re.search(r"photos-view(?:-id)?[-/]\d+", path)
+        or re.search(r"/view[-/]\d+", path)
+    )
+
+
+def page_number(url: str) -> int:
+    match = re.search(r"(?:page[-_=]?|[-_/]p)(\d+)", url, flags=re.IGNORECASE)
+    return int(match.group(1)) if match else 1
+
+
+def collect_album(downloader: Downloader, album_url: str) -> tuple[str, list[str]]:
+    album_id_match = re.search(r"aid[-_=](\d+)", album_url, flags=re.IGNORECASE)
+    album_id = album_id_match.group(1) if album_id_match else ""
+    fallback_title = f"wnacg-{album_id}" if album_id else "manga"
+
+    pending = [album_url]
+    visited: set[str] = set()
+    view_links: list[str] = []
+    seen_views: set[str] = set()
+    direct_images: list[str] = []
+    seen_images: set[str] = set()
+    title = ""
+
+    while pending and len(visited) < 100:
+        # 讓分頁依頁碼處理，圖片順序才不會亂掉。
+        pending.sort(key=page_number)
+        current = pending.pop(0)
+        if current in visited:
+            continue
+        visited.add(current)
+        print(f"讀取相簿頁：{current}")
+        parser, _ = downloader.fetch_page(current, referer=album_url)
+        if not title:
+            title = clean_title(parser.title, fallback_title)
+
+        for href in parser.links:
+            url = absolute_url(current, href)
+            parsed = urllib.parse.urlparse(url)
+            if parsed.scheme not in ("http", "https"):
+                continue
+            if parsed.netloc != urllib.parse.urlparse(album_url).netloc:
+                continue
+            if is_view_link(url):
+                if url not in seen_views:
+                    seen_views.add(url)
+                    view_links.append(url)
+                continue
+            looks_like_album_page = "photos-index" in parsed.path.lower()
+            same_album = not album_id or f"aid-{album_id}" in url or f"aid={album_id}" in url
+            if looks_like_album_page and same_album and url not in visited and url not in pending:
+                pending.append(url)
+
+        for image_url in image_candidates(parser, current):
+            if image_url not in seen_images:
+                seen_images.add(image_url)
+                direct_images.append(image_url)
+
+    image_urls: list[str] = []
+    if view_links:
+        print(f"找到 {len(view_links)} 個圖片頁，正在取得原圖網址……")
+        for index, view_url in enumerate(view_links, start=1):
+            try:
+                parser, _ = downloader.fetch_page(view_url, referer=album_url)
+                image_url = choose_main_image(parser, view_url)
+            except Exception as exc:  # 單頁失敗時保留進度，繼續其他頁。
+                print(f"  [{index}/{len(view_links)}] 讀取失敗：{exc}")
+                continue
+            if image_url:
+                image_urls.append(image_url)
+                print(f"  [{index}/{len(view_links)}] 已取得圖片網址")
+            else:
+                print(f"  [{index}/{len(view_links)}] 找不到圖片")
+    else:
+        image_urls = direct_images
+
+    # 去除重複網址，但保留原本順序。
+    unique_urls = list(dict.fromkeys(image_urls))
+    return title or fallback_title, unique_urls
+
+
+def extension_for(url: str, content_type: str) -> str:
+    suffix = Path(urllib.parse.urlparse(url).path).suffix.lower()
+    if suffix in IMAGE_EXTENSIONS:
+        return ".jpg" if suffix == ".jpeg" else suffix
+    guessed = mimetypes.guess_extension(content_type or "") or ".jpg"
+    return ".jpg" if guessed == ".jpe" else guessed
+
+
+def download_one(
+    downloader: Downloader,
+    index: int,
+    total: int,
+    url: str,
+    folder: Path,
+    referer: str,
+) -> Path:
+    # 先用網址副檔名檢查是否已下載；副檔名不明時下載後再決定。
+    guessed_ext = extension_for(url, "")
+    existing = folder / f"{index:04d}{guessed_ext}"
+    if existing.exists() and existing.stat().st_size > 0:
+        print(f"[{index}/{total}] 已存在，跳過：{existing.name}")
+        return existing
+
+    raw, content_type = downloader.fetch(url, referer=referer)
+    if not raw:
+        raise RuntimeError("下載到空檔案")
+    ext = extension_for(url, content_type)
+    destination = folder / f"{index:04d}{ext}"
+    if destination.exists() and destination.stat().st_size > 0:
+        print(f"[{index}/{total}] 已存在，跳過：{destination.name}")
+        return destination
+    temporary = destination.with_suffix(destination.suffix + ".part")
+    temporary.write_bytes(raw)
+    os.replace(temporary, destination)
+    print(f"[{index}/{total}] 完成：{destination.name}（{len(raw) / 1024:.0f} KB）")
+    return destination
+
+
+def download_album(
+    url: str,
+    output_root: Path,
+    workers: int,
+    make_zip: bool,
+    cookie: str,
+    delay: float,
+) -> Path:
+    downloader = Downloader(cookie=cookie, delay=delay)
+    title, image_urls = collect_album(downloader, url)
+    if not image_urls:
+        raise RuntimeError(
+            "沒有找到可下載的圖片。網站版面可能已變更，或這個頁面需要登入／通過驗證。"
+        )
+
+    folder = output_root / title
+    folder.mkdir(parents=True, exist_ok=True)
+    print(f"\n《{title}》共 {len(image_urls)} 張，下載到：{folder}")
+
+    failures: list[str] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
+        futures = {
+            executor.submit(
+                download_one, downloader, index, len(image_urls), image_url, folder, url
+            ): image_url
+            for index, image_url in enumerate(image_urls, start=1)
+        }
+        for future in concurrent.futures.as_completed(futures):
+            try:
+                future.result()
+            except Exception as exc:
+                failures.append(f"{futures[future]}：{exc}")
+
+    if failures:
+        print("\n以下圖片下載失敗，重新執行同一指令可續傳：")
+        for failure in failures:
+            print(f"- {failure}")
+
+    if make_zip:
+        archive = folder.with_suffix(".zip")
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as zip_file:
+            for image in sorted(folder.iterdir()):
+                if image.is_file() and image.suffix.lower() in IMAGE_EXTENSIONS:
+                    zip_file.write(image, arcname=image.name)
+        print(f"ZIP 已建立：{archive}")
+
+    return folder
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="下載紳士漫畫（wnacg）相簿圖片")
+    parser.add_argument("urls", nargs="*", help="相簿網址，可一次貼多個")
+    parser.add_argument("--list", dest="list_file", help="包含多個相簿網址的文字檔")
+    parser.add_argument(
+        "--out",
+        default=str(Path(__file__).resolve().parent / "downloads"),
+        help="下載根目錄（預設：程式旁邊的 downloads）",
+    )
+    parser.add_argument("--zip", action="store_true", help="下載後另外打包成 ZIP")
+    parser.add_argument("--workers", type=int, default=4, help="同時下載數量（預設 4）")
+    parser.add_argument("--delay", type=float, default=0.2, help="讀取頁面間隔秒數")
+    parser.add_argument(
+        "--cookie",
+        default="",
+        help="選填：你自己登入後取得的 Cookie 字串；一般公開相簿不需要",
+    )
+    args = parser.parse_args()
+
+    urls = list(args.urls)
+    if args.list_file:
+        lines = Path(args.list_file).read_text(encoding="utf-8-sig").splitlines()
+        urls.extend(line.strip() for line in lines if line.strip() and not line.startswith("#"))
+    if not urls:
+        entered = input("請貼上紳士漫畫相簿網址：").strip()
+        if entered:
+            urls.append(entered)
+    if not urls:
+        print("沒有輸入網址。", file=sys.stderr)
+        return 2
+
+    output_root = Path(args.out).expanduser()
+    output_root.mkdir(parents=True, exist_ok=True)
+    failed = 0
+    for url in urls:
+        try:
+            folder = download_album(
+                url=url,
+                output_root=output_root,
+                workers=args.workers,
+                make_zip=args.zip,
+                cookie=args.cookie,
+                delay=args.delay,
+            )
+            print(f"\n完成：{folder}")
+        except Exception as exc:
+            failed += 1
+            print(f"\n下載失敗：{url}\n原因：{exc}", file=sys.stderr)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

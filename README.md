@@ -1,1 +1,58 @@
-# wnacg-downloader
+# 紳士漫畫下載工具
+
+這是一個在 Windows 本機執行的 Python 程式。把整個資料夾放進 `C:\6-Firefox` 後，就能用相簿網址下載圖片。
+
+## 使用前準備
+
+1. 安裝 Python 3，並在安裝畫面勾選 **Add python.exe to PATH**。
+2. 本程式只使用 Python 標準函式庫，不需要另外安裝套件。
+
+## 最簡單的用法
+
+1. 雙擊 `download.bat`。
+2. 貼上相簿網址，例如：
+   `https://www.wnacg.com/photos-index-aid-412819.html`
+3. 按 Enter，等待下載完成。
+4. 圖片會放在程式旁邊的 `downloads\<漫畫標題>` 資料夾，依 `0001.jpg`、`0002.jpg`……排序。
+
+如果把程式放在 `C:\6-Firefox`，下載位置就是：
+
+```text
+C:\6-Firefox\downloads\<漫畫標題>
+```
+
+## 指令用法
+
+在資料夾開啟 PowerShell 或命令提示字元：
+
+```powershell
+py -3 wnacg_downloader.py "https://www.wnacg.com/photos-index-aid-412819.html"
+```
+
+下載後同時打包 ZIP：
+
+```powershell
+py -3 wnacg_downloader.py --zip "相簿網址"
+```
+
+指定下載位置：
+
+```powershell
+py -3 wnacg_downloader.py --out "C:\6-Firefox\downloads" "相簿網址"
+```
+
+批次下載：建立 `urls.txt`，每行放一個相簿網址，再執行：
+
+```powershell
+py -3 wnacg_downloader.py --list urls.txt
+```
+
+## 續傳
+
+中途中斷或少數圖片失敗時，重新執行同一個指令即可。已經下載完成的圖片會自動跳過。
+
+## 如果下載失敗
+
+- 先確認相簿網址能在瀏覽器正常開啟。
+- 如果網站要求登入或驗證，請先在瀏覽器完成，再重新執行。
+- 若仍然失敗，把 PowerShell 顯示的錯誤訊息，或瀏覽器另存的相簿頁面 HTML 傳給薇薇安，就能依實際版面修正解析規則。

@@ -20,7 +20,10 @@ import json
 import mimetypes
 import os
 import re
+import shutil
+import sqlite3
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -220,6 +223,74 @@ def page_number(url: str) -> int:
     return int(match.group(1)) if match else 1
 
 
+def load_firefox_cookies(domain: str) -> tuple[str, int]:
+    """讀取本機 Firefox 已保存的指定網域 Cookie（只在本機使用，不輸出內容）。
+
+    使用者先在 Firefox 完成網站驗證後，程式沿用同一份 Cookie，
+    避免被年齡驗證頁擋下。找不到時回傳 ("", 0)。
+    """
+    roots: list[Path] = []
+    override = os.environ.get("FIREFOX_PROFILES_DIR", "").strip()
+    if override:
+        roots.append(Path(override))
+    appdata = os.environ.get("APPDATA", "").strip()
+    if appdata:
+        roots.append(Path(appdata) / "Mozilla" / "Firefox" / "Profiles")
+    roots.append(Path.home() / ".mozilla" / "firefox")
+    roots.append(Path.home() / "Library" / "Application Support" / "Firefox" / "Profiles")
+
+    cookie_files: list[Path] = []
+    for root in roots:
+        if root.is_dir():
+            cookie_files.extend(root.glob("*/cookies.sqlite"))
+            if (root / "cookies.sqlite").is_file():
+                cookie_files.append(root / "cookies.sqlite")
+    cookie_files.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+
+    cookies: dict[str, str] = {}
+    now = time.time()
+    for cookie_file in cookie_files:
+        temp_path = ""
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".sqlite", delete=False) as temp:
+                temp_path = temp.name
+            shutil.copyfile(cookie_file, temp_path)
+            connection = sqlite3.connect(f"file:{temp_path}?mode=ro", uri=True)
+            try:
+                rows = connection.execute(
+                    "SELECT name, value, host, expiry FROM moz_cookies WHERE host LIKE ?",
+                    (f"%{domain}%",),
+                ).fetchall()
+            finally:
+                connection.close()
+        except (OSError, sqlite3.Error):
+            continue
+        finally:
+            if temp_path:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+        for name, value, host, expiry in rows:
+            host = str(host or "").lstrip(".").lower()
+            if not (host == domain or host.endswith(f".{domain}") or domain.endswith(f".{host}")):
+                continue
+            try:
+                expiry_value = float(expiry or 0)
+            except (TypeError, ValueError):
+                expiry_value = 0
+            # Firefox 的 expiry 是秒；過期的 Cookie 不使用。
+            if expiry_value and expiry_value < now:
+                continue
+            if name and value and name not in cookies:
+                cookies[str(name)] = str(value)
+        if cookies:
+            break
+
+    header = "; ".join(f"{name}={value}" for name, value in cookies.items())
+    return header, len(cookies)
+
+
 def _nhentai_image_urls(media_id: str, page_types: list[str]) -> list[str]:
     extension_by_type = {"j": "jpg", "p": "png", "g": "gif", "w": "webp"}
     return [
@@ -270,6 +341,14 @@ def collect_nhentai(downloader: Downloader, album_url: str, log=print) -> tuple[
     fallback_title = f"nhentai-{gallery_id}"
     origin = f"{parsed_url.scheme}://{parsed_url.netloc}"
 
+    if not downloader.cookie:
+        cookie_header, cookie_count = load_firefox_cookies("nhentai.net")
+        if cookie_header:
+            downloader.cookie = cookie_header
+            log(f"已載入 Firefox 的 nhentai Cookie（{cookie_count} 個，內容不會顯示）")
+        else:
+            log("Firefox 裡找不到 nhentai Cookie；若被年齡驗證擋下，請先在 Firefox 開啟 nhentai 並完成驗證。")
+
     if gallery_id != "unknown":
         for api_url in (
             f"{origin}/api/gallery/{gallery_id}",
@@ -284,7 +363,17 @@ def collect_nhentai(downloader: Downloader, album_url: str, log=print) -> tuple[
                     title, image_urls = parsed
                     log(f"API 找到 {len(image_urls)} 張 nhentai 圖片")
                     return title, image_urls
-                log("API 回應裡沒有可用的圖片資料，改讀相簿頁。")
+                if isinstance(payload, dict):
+                    detail = str(
+                        payload.get("detail")
+                        or payload.get("error")
+                        or payload.get("message")
+                        or ""
+                    )[:200]
+                    keys = ", ".join(sorted(str(key) for key in payload.keys()))[:200]
+                    log(f"API 回應裡沒有可用的圖片資料（欄位：{keys or '無'}；訊息：{detail or '無'}），改讀相簿頁。")
+                else:
+                    log("API 回應裡沒有可用的圖片資料，改讀相簿頁。")
             except Exception as exc:
                 log(f"API 讀取失敗（{exc}），改讀相簿頁。")
 

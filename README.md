@@ -59,5 +59,6 @@ py -3 wnacg_downloader.py --list urls.txt
 ## 如果下載失敗
 
 - 先確認相簿網址能在瀏覽器正常開啟。
+- nhentai 會先顯示年齡驗證頁。請先在 Firefox 開啟 nhentai 相簿並完成驗證；程式會自動沿用 Firefox 已保存的 nhentai Cookie（只在本機讀取，不會顯示或上傳內容），再重新下載即可。
 - 如果網站要求登入或驗證，請先在瀏覽器完成，再重新執行。
 - 若仍然失敗，把 PowerShell 顯示的錯誤訊息，或瀏覽器另存的相簿頁面 HTML 傳給薇薇安，就能依實際版面修正解析規則。

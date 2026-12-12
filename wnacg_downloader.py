@@ -205,7 +205,7 @@ def page_number(url: str) -> int:
     return int(match.group(1)) if match else 1
 
 
-def collect_album(downloader: Downloader, album_url: str) -> tuple[str, list[str]]:
+def collect_album(downloader: Downloader, album_url: str, log=print) -> tuple[str, list[str]]:
     album_id_match = re.search(r"aid[-_=](\d+)", album_url, flags=re.IGNORECASE)
     album_id = album_id_match.group(1) if album_id_match else ""
     fallback_title = f"wnacg-{album_id}" if album_id else "manga"
@@ -225,7 +225,7 @@ def collect_album(downloader: Downloader, album_url: str) -> tuple[str, list[str
         if current in visited:
             continue
         visited.add(current)
-        print(f"讀取相簿頁：{current}")
+        log(f"讀取相簿頁：{current}")
         parser, _ = downloader.fetch_page(current, referer=album_url)
         if not title:
             title = clean_title(parser.title, fallback_title)
@@ -254,19 +254,19 @@ def collect_album(downloader: Downloader, album_url: str) -> tuple[str, list[str
 
     image_urls: list[str] = []
     if view_links:
-        print(f"找到 {len(view_links)} 個圖片頁，正在取得原圖網址……")
+        log(f"找到 {len(view_links)} 個圖片頁，正在取得原圖網址……")
         for index, view_url in enumerate(view_links, start=1):
             try:
                 parser, _ = downloader.fetch_page(view_url, referer=album_url)
                 image_url = choose_main_image(parser, view_url)
             except Exception as exc:  # 單頁失敗時保留進度，繼續其他頁。
-                print(f"  [{index}/{len(view_links)}] 讀取失敗：{exc}")
+                log(f"  [{index}/{len(view_links)}] 讀取失敗：{exc}")
                 continue
             if image_url:
                 image_urls.append(image_url)
-                print(f"  [{index}/{len(view_links)}] 已取得圖片網址")
+                log(f"  [{index}/{len(view_links)}] 已取得圖片網址")
             else:
-                print(f"  [{index}/{len(view_links)}] 找不到圖片")
+                log(f"  [{index}/{len(view_links)}] 找不到圖片")
     else:
         image_urls = direct_images
 
@@ -290,12 +290,13 @@ def download_one(
     url: str,
     folder: Path,
     referer: str,
+    log=print,
 ) -> Path:
     # 先用網址副檔名檢查是否已下載；副檔名不明時下載後再決定。
     guessed_ext = extension_for(url, "")
     existing = folder / f"{index:04d}{guessed_ext}"
     if existing.exists() and existing.stat().st_size > 0:
-        print(f"[{index}/{total}] 已存在，跳過：{existing.name}")
+        log(f"[{index}/{total}] 已存在，跳過：{existing.name}")
         return existing
 
     raw, content_type = downloader.fetch(url, referer=referer)
@@ -304,12 +305,12 @@ def download_one(
     ext = extension_for(url, content_type)
     destination = folder / f"{index:04d}{ext}"
     if destination.exists() and destination.stat().st_size > 0:
-        print(f"[{index}/{total}] 已存在，跳過：{destination.name}")
+        log(f"[{index}/{total}] 已存在，跳過：{destination.name}")
         return destination
     temporary = destination.with_suffix(destination.suffix + ".part")
     temporary.write_bytes(raw)
     os.replace(temporary, destination)
-    print(f"[{index}/{total}] 完成：{destination.name}（{len(raw) / 1024:.0f} KB）")
+    log(f"[{index}/{total}] 完成：{destination.name}（{len(raw) / 1024:.0f} KB）")
     return destination
 
 
@@ -320,9 +321,10 @@ def download_album(
     make_zip: bool,
     cookie: str,
     delay: float,
+    log=print,
 ) -> Path:
     downloader = Downloader(cookie=cookie, delay=delay)
-    title, image_urls = collect_album(downloader, url)
+    title, image_urls = collect_album(downloader, url, log=log)
     if not image_urls:
         raise RuntimeError(
             "沒有找到可下載的圖片。網站版面可能已變更，或這個頁面需要登入／通過驗證。"
@@ -330,13 +332,13 @@ def download_album(
 
     folder = output_root / title
     folder.mkdir(parents=True, exist_ok=True)
-    print(f"\n《{title}》共 {len(image_urls)} 張，下載到：{folder}")
+    log(f"《{title}》共 {len(image_urls)} 張，下載到：{folder}")
 
     failures: list[str] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
         futures = {
             executor.submit(
-                download_one, downloader, index, len(image_urls), image_url, folder, url
+                download_one, downloader, index, len(image_urls), image_url, folder, url, log
             ): image_url
             for index, image_url in enumerate(image_urls, start=1)
         }
@@ -347,9 +349,9 @@ def download_album(
                 failures.append(f"{futures[future]}：{exc}")
 
     if failures:
-        print("\n以下圖片下載失敗，重新執行同一指令可續傳：")
+        log("以下圖片下載失敗，重新執行同一指令可續傳：")
         for failure in failures:
-            print(f"- {failure}")
+            log(f"- {failure}")
 
     if make_zip:
         archive = folder.with_suffix(".zip")
@@ -357,7 +359,7 @@ def download_album(
             for image in sorted(folder.iterdir()):
                 if image.is_file() and image.suffix.lower() in IMAGE_EXTENSIONS:
                     zip_file.write(image, arcname=image.name)
-        print(f"ZIP 已建立：{archive}")
+        log(f"ZIP 已建立：{archive}")
 
     return folder
 

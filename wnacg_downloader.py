@@ -98,13 +98,16 @@ class Downloader:
     def __init__(self, cookie: str = "", delay: float = 0.2) -> None:
         self.cookie = cookie.strip()
         self.delay = max(0.0, delay)
+        self.last_status = 0
+        self.last_final_url = ""
+        self.last_content_type = ""
 
     def fetch(self, url: str, referer: str = "", retries: int = 3) -> tuple[bytes, str]:
         last_error: Exception | None = None
         for attempt in range(1, retries + 1):
             request = urllib.request.Request(url)
             request.add_header("User-Agent", USER_AGENT)
-            request.add_header("Accept", "text/html,application/xhtml+xml,image/*,*/*;q=0.8")
+            request.add_header("Accept", "text/html,application/xhtml+xml,application/json,image/*,*/*;q=0.8")
             request.add_header("Accept-Language", "zh-TW,zh;q=0.9,en;q=0.7")
             if referer:
                 request.add_header("Referer", referer)
@@ -112,7 +115,10 @@ class Downloader:
                 request.add_header("Cookie", self.cookie)
             try:
                 with urllib.request.urlopen(request, timeout=30) as response:
-                    return response.read(), response.headers.get_content_type()
+                    self.last_status = response.status
+                    self.last_final_url = response.geturl()
+                    self.last_content_type = response.headers.get_content_type()
+                    return response.read(), self.last_content_type
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 last_error = exc
                 if attempt < retries:
@@ -214,14 +220,87 @@ def page_number(url: str) -> int:
     return int(match.group(1)) if match else 1
 
 
+def _nhentai_image_urls(media_id: str, page_types: list[str]) -> list[str]:
+    extension_by_type = {"j": "jpg", "p": "png", "g": "gif", "w": "webp"}
+    return [
+        f"https://i.nhentai.net/galleries/{media_id}/{index}.{extension_by_type[page_type]}"
+        for index, page_type in enumerate(page_types, start=1)
+        if page_type in extension_by_type
+    ]
+
+
+def _parse_nhentai_api_payload(payload: object, fallback_title: str) -> tuple[str, list[str]] | None:
+    if not isinstance(payload, dict):
+        return None
+    for key in ("result", "data", "gallery"):
+        nested = payload.get(key)
+        if isinstance(nested, dict) and ("media_id" in nested or "images" in nested):
+            payload = nested
+            break
+    media_id = str(payload.get("media_id") or "")
+    images = payload.get("images")
+    if not media_id or not isinstance(images, dict):
+        return None
+    pages = images.get("pages")
+    if not isinstance(pages, list) or not pages:
+        return None
+    page_types = [str(page.get("t", "")) for page in pages if isinstance(page, dict)]
+    image_urls = _nhentai_image_urls(media_id, page_types)
+    if not image_urls:
+        return None
+    title_data = payload.get("title")
+    title = ""
+    if isinstance(title_data, dict):
+        title = str(
+            title_data.get("pretty")
+            or title_data.get("english")
+            or title_data.get("japanese")
+            or ""
+        )
+    elif isinstance(title_data, str):
+        title = title_data
+    return clean_title(title, fallback_title), image_urls
+
+
 def collect_nhentai(downloader: Downloader, album_url: str, log=print) -> tuple[str, list[str]]:
-    """解析 nhentai 相簿頁，取得每一頁原圖網址。"""
-    gallery_match = re.search(r"/g/(\d+)", urllib.parse.urlparse(album_url).path)
+    """解析 nhentai 相簿，優先使用 API，再備援解析 HTML。"""
+    parsed_url = urllib.parse.urlparse(album_url)
+    gallery_match = re.search(r"/g/(\d+)", parsed_url.path)
     gallery_id = gallery_match.group(1) if gallery_match else "unknown"
     fallback_title = f"nhentai-{gallery_id}"
+    origin = f"{parsed_url.scheme}://{parsed_url.netloc}"
+
+    if gallery_id != "unknown":
+        for api_url in (
+            f"{origin}/api/gallery/{gallery_id}",
+            f"{origin}/api/v2/galleries/{gallery_id}",
+        ):
+            try:
+                log(f"讀取 nhentai API：{api_url}")
+                raw, _ = downloader.fetch(api_url, referer=album_url, retries=1)
+                payload = json.loads(decode_html(raw))
+                parsed = _parse_nhentai_api_payload(payload, fallback_title)
+                if parsed:
+                    title, image_urls = parsed
+                    log(f"API 找到 {len(image_urls)} 張 nhentai 圖片")
+                    return title, image_urls
+                log("API 回應裡沒有可用的圖片資料，改讀相簿頁。")
+            except Exception as exc:
+                log(f"API 讀取失敗（{exc}），改讀相簿頁。")
 
     log(f"讀取 nhentai 相簿頁：{album_url}")
-    parser, text = downloader.fetch_page(album_url, referer=album_url)
+    parser, raw_text = downloader.fetch_page(album_url, referer=album_url)
+    text = (
+        html.unescape(raw_text)
+        .replace("\\/", "/")
+        .replace("\\u0022", '"')
+        .replace("&quot;", '"')
+    )
+    log(
+        "相簿頁回應："
+        f"HTTP {downloader.last_status or '?'}，"
+        f"{len(raw_text)} 字元，標題「{parser.title or '(無)'}」"
+    )
 
     title = ""
     for key in ("pretty", "english", "japanese"):
@@ -237,8 +316,6 @@ def collect_nhentai(downloader: Downloader, album_url: str, log=print) -> tuple[
 
     media_match = re.search(r'"media_id"\s*:\s*"?([0-9]+)"?', text)
     media_id = media_match.group(1) if media_match else ""
-    extension_by_type = {"j": "jpg", "p": "png", "g": "gif", "w": "webp"}
-
     if media_id:
         pages_match = re.search(
             r'"pages"\s*:\s*\[(.*?)\]\s*,\s*"cover"',
@@ -248,18 +325,14 @@ def collect_nhentai(downloader: Downloader, album_url: str, log=print) -> tuple[
         page_types = []
         if pages_match:
             page_types = re.findall(r'"t"\s*:\s*"([jpgw])"', pages_match.group(1))
-        if page_types:
-            image_urls = [
-                f"https://i.nhentai.net/galleries/{media_id}/{index}.{extension_by_type[page_type]}"
-                for index, page_type in enumerate(page_types, start=1)
-            ]
+        image_urls = _nhentai_image_urls(media_id, page_types)
+        if image_urls:
             log(f"找到 {len(image_urls)} 張 nhentai 圖片")
             return title, image_urls
 
-    # 備援：從縮圖網址推回原圖網址。
     thumbnails: dict[int, str] = {}
     for found_media_id, page, extension in re.findall(
-        r"https?://t\d*\.nhentai\.net/galleries/(\d+)/(\d+)t\.(jpg|jpeg|png|webp|gif)",
+        r"(?:https?:)?//[ti]\d*\.nhentai\.net/galleries/(\d+)/(\d+)t\.(jpg|jpeg|png|webp|gif)",
         text,
         flags=re.IGNORECASE,
     ):
@@ -273,7 +346,6 @@ def collect_nhentai(downloader: Downloader, album_url: str, log=print) -> tuple[
         log(f"從縮圖找到 {len(image_urls)} 張 nhentai 圖片")
         return title, image_urls
 
-    # 最後備援：逐頁開啟 /g/<id>/<page>/，抓取該頁主圖。
     view_links: list[str] = []
     seen: set[str] = set()
     for href in parser.links:
@@ -295,7 +367,23 @@ def collect_nhentai(downloader: Downloader, album_url: str, log=print) -> tuple[
             if image_url:
                 image_urls.append(image_url)
                 log(f"  [{index}/{len(view_links)}] 已取得圖片網址")
-    return title, list(dict.fromkeys(image_urls))
+        if image_urls:
+            return title, list(dict.fromkeys(image_urls))
+
+    lowered = text.lower()
+    hints = []
+    if "cloudflare" in lowered or "verify you are human" in lowered or "just a moment" in lowered:
+        hints.append("疑似 Cloudflare 驗證頁")
+    if "age verification" in lowered or "are you 18" in lowered or "over 18" in lowered:
+        hints.append("疑似年齡驗證頁")
+    if "log in" in lowered or "sign in" in lowered:
+        hints.append("頁面包含登入提示")
+    if downloader.last_final_url and downloader.last_final_url != album_url:
+        hints.append(f"被重新導向到 {downloader.last_final_url}")
+    hint_text = "；".join(hints) if hints else "頁面中沒有 gallery 資料、縮圖或圖片頁連結"
+    log(f"nhentai 解析失敗診斷：{hint_text}")
+    log("請先在 Firefox 開啟這個相簿並完成任何驗證，再重新下載；若仍失敗，請把這段紀錄傳給薇薇安。")
+    return title, []
 
 
 def collect_album(downloader: Downloader, album_url: str, log=print) -> tuple[str, list[str]]:

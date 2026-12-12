@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         漫畫標記器（射了／不想看）
 // @namespace    manga-marker
-// @version      1.0.0
+// @version      1.1.0
 // @description  在 wnacg / nhentai 列表封面標記「射了」或「不想看」，獨立運作，不連下載器
 // @match        *://*.wnacg.com/*
 // @match        *://nhentai.net/*
@@ -149,6 +149,11 @@
       <p class="summary"></p>
       <p>在封面上點標籤切換：＋ 標記 → ✓ 射了 → ✕ 不想看 → 取消。<br>
       匯入舊紀錄：貼上網址清單（一行一個）會標記為「射了」；貼上匯出的 JSON 會完整還原。</p>
+      <div class="row">
+        <button type="button" class="bulk-done">本頁全部射了</button>
+        <button type="button" class="bulk-skip secondary">本頁全部不想看</button>
+        <button type="button" class="bulk-clear secondary">清除本頁標記</button>
+      </div>
       <textarea placeholder="貼上要匯入的網址或 JSON"></textarea>
       <div class="row">
         <button type="button" class="import">匯入</button>
@@ -183,6 +188,37 @@
     root.classList.toggle('open');
     renderPanel();
   });
+
+  function pageKeys() {
+    const keys = new Set();
+    document.querySelectorAll('a[href]').forEach((anchor) => {
+      if (!anchor.querySelector('img')) return;
+      const key = albumKey(anchor.href);
+      if (key) keys.add(key);
+    });
+    return [...keys];
+  }
+
+  function bulkMark(state) {
+    const keys = pageKeys();
+    if (!keys.length) {
+      renderPanel('這一頁找不到可以標記的漫畫封面。');
+      return;
+    }
+    const marks = loadMarks();
+    keys.forEach((key) => {
+      if (state) marks[key] = state;
+      else delete marks[key];
+    });
+    saveMarks(marks);
+    scan();
+    const label = state ? STATES[state].label : '清除標記';
+    renderPanel(`本頁 ${keys.length} 本已批次處理：${label}。`);
+  }
+
+  root.querySelector('.bulk-done').addEventListener('click', () => bulkMark('done'));
+  root.querySelector('.bulk-skip').addEventListener('click', () => bulkMark('skip'));
+  root.querySelector('.bulk-clear').addEventListener('click', () => bulkMark(''));
 
   root.querySelector('.import').addEventListener('click', () => {
     const text = root.querySelector('textarea').value.trim();

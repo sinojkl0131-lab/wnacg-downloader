@@ -68,6 +68,10 @@ HTML = r"""<!doctype html>
     @keyframes shine { from { background-position: 0% 0; } to { background-position: 200% 0; } }
     pre { white-space: pre-wrap; word-break: break-word; min-height: 170px; max-height: 400px; overflow: auto; background: #0d0812; border: 1px solid #3c2946; border-radius: 16px; padding: 18px; line-height: 1.65; color: #e9dcf0; }
     .hint { color: #b9a5ba; font-size: 14px; line-height: 1.7; }
+    .queue-box { margin-top: 18px; padding: 16px; border-radius: 16px; background: #1d1228; border: 1px dashed #6d4b68; }
+    .queue-box h2 { margin: 0 0 8px; font-size: 19px; }
+    .queue-list { margin: 10px 0; padding-left: 22px; color: #e9dcf0; line-height: 1.7; word-break: break-all; }
+    .queue-actions { display: flex; flex-wrap: wrap; gap: 10px; }
     @media (max-width: 620px) {
       .card { padding: 22px; }
       .path-row { grid-template-columns: 1fr; }
@@ -85,6 +89,17 @@ HTML = r"""<!doctype html>
       <span class="field-label">相簿網址</span>
       <div id="urlFields"></div>
       <button id="addUrl" class="secondary" type="button">＋ 新增連結欄位</button>
+
+      <section class="queue-box" aria-label="收集清單">
+        <h2>收集清單 <span id="queueCount">（0 本）</span></h2>
+        <p class="hint">瀏覽時用收集器加入的相簿會先放在這裡。收集夠了，按「匯入收集清單」就會填進上方欄位，再按開始下載。</p>
+        <ol id="queueList" class="queue-list"></ol>
+        <div class="queue-actions">
+          <button id="importQueue" class="secondary" type="button">匯入收集清單</button>
+          <button id="refreshQueue" class="secondary" type="button">重新整理清單</button>
+          <button id="clearQueue" class="secondary" type="button">清空收集清單</button>
+        </div>
+      </section>
 
       <label class="field-label" for="outputDir">下載位置</label>
       <div class="path-row">
@@ -147,6 +162,16 @@ HTML = r"""<!doctype html>
       input.value = value;
       input.addEventListener('keydown', (event) => {
         if (event.key === 'Enter') startButton.click();
+      });
+      input.addEventListener('paste', (event) => {
+        const text = (event.clipboardData || window.clipboardData).getData('text');
+        const lines = text.split(/\s+/).map((line) => line.trim()).filter(Boolean);
+        if (lines.length > 1) {
+          event.preventDefault();
+          input.value = lines[0];
+          lines.slice(1).forEach((line) => addUrlField(line));
+          statusBox.textContent = `已貼上 ${lines.length} 個連結。`;
+        }
       });
       row.querySelector('.remove').addEventListener('click', () => {
         row.remove();
@@ -269,7 +294,69 @@ HTML = r"""<!doctype html>
       statusBox.textContent = data.message;
     });
 
+    const queueCount = document.querySelector('#queueCount');
+    const queueList = document.querySelector('#queueList');
+    let queuedUrls = [];
+
+    function renderQueue(urls) {
+      queuedUrls = urls;
+      queueCount.textContent = `（${urls.length} 本）`;
+      queueList.innerHTML = '';
+      urls.forEach((url) => {
+        const item = document.createElement('li');
+        item.textContent = url;
+        queueList.appendChild(item);
+      });
+    }
+
+    async function refreshQueue(importNow = false) {
+      try {
+        const response = await fetch('/api/queue');
+        const data = await response.json();
+        renderQueue(data.urls || []);
+        if (importNow && queuedUrls.length) importQueuedUrls();
+      } catch (error) {
+        statusBox.textContent = '無法讀取收集清單，請確認下載器伺服器還在執行。';
+      }
+    }
+
+    function importQueuedUrls() {
+      if (!queuedUrls.length) {
+        statusBox.textContent = '收集清單是空的，先去瀏覽相簿並加入清單吧。';
+        return;
+      }
+      const existing = new Set(
+        [...urlFields.querySelectorAll('input')].map((input) => input.value.trim()).filter(Boolean)
+      );
+      const emptyInput = [...urlFields.querySelectorAll('input')].find((input) => !input.value.trim());
+      let added = 0;
+      queuedUrls.forEach((url) => {
+        if (existing.has(url)) return;
+        if (emptyInput && added === 0) emptyInput.value = url;
+        else addUrlField(url);
+        existing.add(url);
+        added += 1;
+      });
+      statusBox.textContent = added
+        ? `已匯入 ${added} 本收集的相簿，確認下載位置後按開始下載。`
+        : '收集清單裡的相簿已經都在欄位裡了。';
+    }
+
+    document.querySelector('#importQueue').addEventListener('click', importQueuedUrls);
+    document.querySelector('#refreshQueue').addEventListener('click', () => refreshQueue(true));
+    document.querySelector('#clearQueue').addEventListener('click', async () => {
+      const response = await fetch('/api/queue/clear', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}'
+      });
+      const data = await response.json();
+      renderQueue([]);
+      statusBox.textContent = data.message;
+    });
+
     refreshStatus();
+    refreshQueue(true);
   </script>
 </body>
 </html>
@@ -383,6 +470,27 @@ class JobState:
 
 JOB = JobState()
 
+QUEUE_FILE = BASE_DIR / "queue.json"
+QUEUE_LOCK = threading.Lock()
+
+
+def load_queue() -> list[str]:
+    try:
+        data = json.loads(QUEUE_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if isinstance(data, list):
+        return [str(url) for url in data if str(url).strip()]
+    return []
+
+
+def save_queue(urls: list[str]) -> None:
+    QUEUE_FILE.write_text(
+        json.dumps(urls, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
 
 def validate_album_url(url: str) -> str:
     parsed = urllib.parse.urlparse(url.strip())
@@ -484,6 +592,9 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -507,7 +618,20 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/status":
             self.send_json(JOB.snapshot())
             return
+        if path == "/api/queue":
+            with QUEUE_LOCK:
+                urls = load_queue()
+            self.send_json({"urls": urls, "count": len(urls)})
+            return
         self.send_json({"message": "找不到這個頁面。"}, status=404)
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def do_POST(self) -> None:
         path = urllib.parse.urlparse(self.path).path
@@ -551,6 +675,46 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"message": f"無法開啟資料夾：{exc}"}, status=500)
                 return
             self.send_json({"message": f"已開啟資料夾：{folder}"})
+            return
+
+        if path == "/api/queue":
+            raw_urls = payload.get("urls", [])
+            if isinstance(raw_urls, str):
+                raw_urls = [raw_urls]
+            if not isinstance(raw_urls, list):
+                self.send_json({"message": "連結欄位格式錯誤。"}, status=400)
+                return
+            try:
+                new_urls = [
+                    validate_album_url(str(url))
+                    for url in raw_urls
+                    if str(url).strip()
+                ]
+            except Exception as exc:
+                self.send_json({"message": str(exc)}, status=400)
+                return
+            with QUEUE_LOCK:
+                urls = load_queue()
+                added = 0
+                for url in new_urls:
+                    if url not in urls:
+                        urls.append(url)
+                        added += 1
+                save_queue(urls)
+            self.send_json(
+                {
+                    "message": f"已加入收集清單（新增 {added} 本，共 {len(urls)} 本）。",
+                    "urls": urls,
+                    "count": len(urls),
+                    "added": added,
+                }
+            )
+            return
+
+        if path == "/api/queue/clear":
+            with QUEUE_LOCK:
+                save_queue([])
+            self.send_json({"message": "收集清單已清空。", "urls": [], "count": 0})
             return
 
         if path != "/api/download":

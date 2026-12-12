@@ -322,8 +322,11 @@ def download_album(
     cookie: str,
     delay: float,
     log=print,
+    progress=None,
 ) -> Path:
     downloader = Downloader(cookie=cookie, delay=delay)
+    if progress:
+        progress(current=0, total=0, percent=0, phase="collecting")
     title, image_urls = collect_album(downloader, url, log=log)
     if not image_urls:
         raise RuntimeError(
@@ -333,8 +336,11 @@ def download_album(
     folder = output_root / title
     folder.mkdir(parents=True, exist_ok=True)
     log(f"《{title}》共 {len(image_urls)} 張，下載到：{folder}")
+    if progress:
+        progress(current=0, total=len(image_urls), percent=0, phase="downloading")
 
     failures: list[str] = []
+    completed = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
         futures = {
             executor.submit(
@@ -347,6 +353,14 @@ def download_album(
                 future.result()
             except Exception as exc:
                 failures.append(f"{futures[future]}：{exc}")
+            completed += 1
+            if progress:
+                progress(
+                    current=completed,
+                    total=len(image_urls),
+                    percent=round(completed * 100 / len(image_urls)),
+                    phase="downloading",
+                )
 
     if failures:
         log("以下圖片下載失敗，重新執行同一指令可續傳：")

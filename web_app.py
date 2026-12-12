@@ -93,10 +93,6 @@ HTML = r"""<!doctype html>
       </div>
       <p class="hint">可以按「選擇資料夾」開啟 Windows 選取視窗，也可以直接貼上完整路徑，例如 C:\6-Firefox\downloads。</p>
 
-      <div class="options">
-        <label><input id="zip" type="checkbox"> 每本下載後另外打包 ZIP</label>
-      </div>
-
       <div class="actions">
         <button id="start" type="button">開始下載</button>
         <button id="openFolder" class="secondary" type="button">開啟下載位置</button>
@@ -122,7 +118,6 @@ HTML = r"""<!doctype html>
   <script>
     const urlFields = document.querySelector('#urlFields');
     const outputDirInput = document.querySelector('#outputDir');
-    const zipInput = document.querySelector('#zip');
     const startButton = document.querySelector('#start');
     const statusBox = document.querySelector('#status');
     const logBox = document.querySelector('#log');
@@ -145,7 +140,7 @@ HTML = r"""<!doctype html>
       const row = document.createElement('div');
       row.className = 'url-row';
       row.innerHTML = `
-        <input type="url" placeholder="https://www.wnacg.com/photos-index-aid-412819.html" autocomplete="off">
+        <input type="url" placeholder="貼上 wnacg 或 nhentai 相簿網址" autocomplete="off">
         <button class="remove" type="button" title="移除這個欄位" aria-label="移除這個欄位">×</button>
       `;
       const input = row.querySelector('input');
@@ -227,8 +222,7 @@ HTML = r"""<!doctype html>
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           urls,
-          output_dir: outputDirInput.value.trim(),
-          zip: zipInput.checked
+          output_dir: outputDirInput.value.trim()
         })
       });
       const data = await response.json();
@@ -395,8 +389,14 @@ def validate_album_url(url: str) -> str:
     host = (parsed.hostname or "").lower()
     if parsed.scheme not in ("http", "https"):
         raise ValueError("網址必須以 http:// 或 https:// 開頭。")
-    if host != "wnacg.com" and not host.endswith(".wnacg.com"):
-        raise ValueError("目前只接受 wnacg.com 的相簿網址。")
+    supported = (
+        host == "wnacg.com"
+        or host.endswith(".wnacg.com")
+        or host == "nhentai.net"
+        or host.endswith(".nhentai.net")
+    )
+    if not supported:
+        raise ValueError("目前只接受 wnacg.com 或 nhentai.net 的相簿網址。")
     return url.strip()
 
 
@@ -409,7 +409,7 @@ def resolve_output_dir(value: str) -> Path:
     return path.resolve()
 
 
-def run_downloads(urls: list[str], output_dir: Path, make_zip: bool) -> None:
+def run_downloads(urls: list[str], output_dir: Path) -> None:
     folders: list[Path] = []
     failures: list[str] = []
     try:
@@ -433,7 +433,6 @@ def run_downloads(urls: list[str], output_dir: Path, make_zip: bool) -> None:
                     url=url,
                     output_root=output_dir,
                     workers=4,
-                    make_zip=make_zip,
                     cookie="",
                     delay=0.2,
                     log=JOB.log,
@@ -578,7 +577,6 @@ class Handler(BaseHTTPRequestHandler):
             output_dir = resolve_output_dir(str(payload.get("output_dir", "")))
             if output_dir.exists() and not output_dir.is_dir():
                 raise ValueError("下載位置不是資料夾，請重新選擇。")
-            make_zip = bool(payload.get("zip", False))
         except Exception as exc:
             self.send_json({"message": str(exc)}, status=400)
             return
@@ -589,7 +587,7 @@ class Handler(BaseHTTPRequestHandler):
 
         thread = threading.Thread(
             target=run_downloads,
-            args=(urls, output_dir, make_zip),
+            args=(urls, output_dir),
             daemon=True,
         )
         thread.start()

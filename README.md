@@ -1,6 +1,6 @@
 # 紳士漫畫下載工具
 
-這是一個在 Windows 本機執行的 Python 程式。把整個資料夾放進 `C:\6-Firefox` 後，就能用相簿網址下載圖片。
+這是一個在 Windows 本機執行的 Python 程式，支援紳士漫畫（wnacg）與 nhentai 相簿。把整個資料夾放進 `C:\6-Firefox` 後，就能用相簿網址下載圖片。
 
 ## 使用前準備
 
@@ -13,7 +13,7 @@
 2. 程式會在本機啟動網頁伺服器，並嘗試用 Firefox 開啟 `http://127.0.0.1:8765/`。
 3. 貼上相簿網址；需要一次下載多本時，按「＋ 新增連結欄位」增加欄位。
 4. 按「選擇資料夾」挑選下載位置，或直接貼上完整路徑。
-5. 選擇是否打包 ZIP，再按「開始下載」。按鈕文字、百分比與進度條會即時更新。
+5. 按「開始下載」。按鈕文字、百分比與進度條會即時更新。
 6. 完成後可按「開啟下載位置」查看圖片。
 7. 關閉啟動程式的命令視窗，就會停止本機網頁伺服器。
 
@@ -21,7 +21,7 @@
 
 1. 雙擊 `download.bat`。
 2. 貼上相簿網址，例如：
-   `https://www.wnacg.com/photos-index-aid-412819.html`
+   `https://www.wnacg.com/photos-index-aid-412819.html` 或 `https://nhentai.net/g/703510/`
 3. 按 Enter，等待下載完成。
 4. 圖片會放在程式旁邊的 `downloads\<漫畫標題>` 資料夾，依 `0001.jpg`、`0002.jpg`……排序。
 
@@ -39,11 +39,6 @@ C:\6-Firefox\downloads\<漫畫標題>
 py -3 wnacg_downloader.py "https://www.wnacg.com/photos-index-aid-412819.html"
 ```
 
-下載後同時打包 ZIP：
-
-```powershell
-py -3 wnacg_downloader.py --zip "相簿網址"
-```
 
 指定下載位置：
 

@@ -5,7 +5,6 @@
 只使用 Python 標準函式庫，不需要另外安裝套件。
 用法：
     python wnacg_downloader.py "https://www.wnacg.com/photos-index-aid-412819.html"
-    python wnacg_downloader.py --zip "相簿網址"
     python wnacg_downloader.py --list urls.txt
 
 不帶網址執行時，程式會請你貼上相簿網址。
@@ -17,6 +16,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import html
+import json
 import mimetypes
 import os
 import re
@@ -25,7 +25,6 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import zipfile
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -51,8 +50,10 @@ class PageParser(HTMLParser):
         self.images: list[dict[str, str]] = []
         self.title_parts: list[str] = []
         self.h2_parts: list[str] = []
+        self.h1_parts: list[str] = []
         self._in_title = False
         self._in_h2 = False
+        self._in_h1 = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         data = {key.lower(): (value or "") for key, value in attrs}
@@ -64,22 +65,29 @@ class PageParser(HTMLParser):
             self._in_title = True
         elif tag == "h2":
             self._in_h2 = True
+        elif tag == "h1":
+            self._in_h1 = True
 
     def handle_endtag(self, tag: str) -> None:
         if tag == "title":
             self._in_title = False
         elif tag == "h2":
             self._in_h2 = False
+        elif tag == "h1":
+            self._in_h1 = False
+        self._in_h1 = False
 
     def handle_data(self, data: str) -> None:
         if self._in_title:
             self.title_parts.append(data)
         if self._in_h2:
             self.h2_parts.append(data)
+        if self._in_h1:
+            self.h1_parts.append(data)
 
     @property
     def title(self) -> str:
-        for parts in (self.h2_parts, self.title_parts):
+        for parts in (self.h1_parts, self.h2_parts, self.title_parts):
             text = " ".join("".join(parts).split()).strip()
             if text:
                 return text
@@ -197,6 +205,7 @@ def is_view_link(url: str) -> bool:
     return bool(
         re.search(r"photos-view(?:-id)?[-/]\d+", path)
         or re.search(r"/view[-/]\d+", path)
+        or re.search(r"/g/\d+/\d+/?$", path)
     )
 
 
@@ -205,7 +214,94 @@ def page_number(url: str) -> int:
     return int(match.group(1)) if match else 1
 
 
+def collect_nhentai(downloader: Downloader, album_url: str, log=print) -> tuple[str, list[str]]:
+    """解析 nhentai 相簿頁，取得每一頁原圖網址。"""
+    gallery_match = re.search(r"/g/(\d+)", urllib.parse.urlparse(album_url).path)
+    gallery_id = gallery_match.group(1) if gallery_match else "unknown"
+    fallback_title = f"nhentai-{gallery_id}"
+
+    log(f"讀取 nhentai 相簿頁：{album_url}")
+    parser, text = downloader.fetch_page(album_url, referer=album_url)
+
+    title = ""
+    for key in ("pretty", "english", "japanese"):
+        match = re.search(rf'"{key}"\s*:\s*"((?:\\.|[^"\\])*)"', text)
+        if match:
+            try:
+                title = json.loads(f'"{match.group(1)}"')
+            except json.JSONDecodeError:
+                title = match.group(1)
+            if title.strip():
+                break
+    title = clean_title(title or parser.title, fallback_title)
+
+    media_match = re.search(r'"media_id"\s*:\s*"?([0-9]+)"?', text)
+    media_id = media_match.group(1) if media_match else ""
+    extension_by_type = {"j": "jpg", "p": "png", "g": "gif", "w": "webp"}
+
+    if media_id:
+        pages_match = re.search(
+            r'"pages"\s*:\s*\[(.*?)\]\s*,\s*"cover"',
+            text,
+            flags=re.DOTALL,
+        )
+        page_types = []
+        if pages_match:
+            page_types = re.findall(r'"t"\s*:\s*"([jpgw])"', pages_match.group(1))
+        if page_types:
+            image_urls = [
+                f"https://i.nhentai.net/galleries/{media_id}/{index}.{extension_by_type[page_type]}"
+                for index, page_type in enumerate(page_types, start=1)
+            ]
+            log(f"找到 {len(image_urls)} 張 nhentai 圖片")
+            return title, image_urls
+
+    # 備援：從縮圖網址推回原圖網址。
+    thumbnails: dict[int, str] = {}
+    for found_media_id, page, extension in re.findall(
+        r"https?://t\d*\.nhentai\.net/galleries/(\d+)/(\d+)t\.(jpg|jpeg|png|webp|gif)",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        page_number = int(page)
+        ext = "jpg" if extension.lower() == "jpeg" else extension.lower()
+        thumbnails[page_number] = (
+            f"https://i.nhentai.net/galleries/{found_media_id}/{page_number}.{ext}"
+        )
+    if thumbnails:
+        image_urls = [thumbnails[page] for page in sorted(thumbnails)]
+        log(f"從縮圖找到 {len(image_urls)} 張 nhentai 圖片")
+        return title, image_urls
+
+    # 最後備援：逐頁開啟 /g/<id>/<page>/，抓取該頁主圖。
+    view_links: list[str] = []
+    seen: set[str] = set()
+    for href in parser.links:
+        url = absolute_url(album_url, href)
+        if is_view_link(url) and url not in seen:
+            seen.add(url)
+            view_links.append(url)
+    view_links.sort(key=lambda url: int(re.search(r"/g/\d+/(\d+)", url).group(1)))
+    image_urls = []
+    if view_links:
+        log(f"找到 {len(view_links)} 個 nhentai 圖片頁，正在取得原圖網址……")
+        for index, view_url in enumerate(view_links, start=1):
+            try:
+                view_parser, _ = downloader.fetch_page(view_url, referer=album_url)
+                image_url = choose_main_image(view_parser, view_url)
+            except Exception as exc:
+                log(f"  [{index}/{len(view_links)}] 讀取失敗：{exc}")
+                continue
+            if image_url:
+                image_urls.append(image_url)
+                log(f"  [{index}/{len(view_links)}] 已取得圖片網址")
+    return title, list(dict.fromkeys(image_urls))
+
+
 def collect_album(downloader: Downloader, album_url: str, log=print) -> tuple[str, list[str]]:
+    host = (urllib.parse.urlparse(album_url).hostname or "").lower()
+    if host == "nhentai.net" or host.endswith(".nhentai.net"):
+        return collect_nhentai(downloader, album_url, log=log)
     album_id_match = re.search(r"aid[-_=](\d+)", album_url, flags=re.IGNORECASE)
     album_id = album_id_match.group(1) if album_id_match else ""
     fallback_title = f"wnacg-{album_id}" if album_id else "manga"
@@ -318,7 +414,6 @@ def download_album(
     url: str,
     output_root: Path,
     workers: int,
-    make_zip: bool,
     cookie: str,
     delay: float,
     log=print,
@@ -367,19 +462,11 @@ def download_album(
         for failure in failures:
             log(f"- {failure}")
 
-    if make_zip:
-        archive = folder.with_suffix(".zip")
-        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as zip_file:
-            for image in sorted(folder.iterdir()):
-                if image.is_file() and image.suffix.lower() in IMAGE_EXTENSIONS:
-                    zip_file.write(image, arcname=image.name)
-        log(f"ZIP 已建立：{archive}")
-
     return folder
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="下載紳士漫畫（wnacg）相簿圖片")
+    parser = argparse.ArgumentParser(description="下載 wnacg／nhentai 相簿圖片")
     parser.add_argument("urls", nargs="*", help="相簿網址，可一次貼多個")
     parser.add_argument("--list", dest="list_file", help="包含多個相簿網址的文字檔")
     parser.add_argument(
@@ -387,7 +474,6 @@ def main() -> int:
         default=str(Path(__file__).resolve().parent / "downloads"),
         help="下載根目錄（預設：程式旁邊的 downloads）",
     )
-    parser.add_argument("--zip", action="store_true", help="下載後另外打包成 ZIP")
     parser.add_argument("--workers", type=int, default=4, help="同時下載數量（預設 4）")
     parser.add_argument("--delay", type=float, default=0.2, help="讀取頁面間隔秒數")
     parser.add_argument(
@@ -418,7 +504,6 @@ def main() -> int:
                 url=url,
                 output_root=output_root,
                 workers=args.workers,
-                make_zip=args.zip,
                 cookie=args.cookie,
                 delay=args.delay,
             )

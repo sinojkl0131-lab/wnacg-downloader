@@ -27,7 +27,7 @@ from wnacg_downloader import download_album
 
 BASE_DIR = Path(__file__).resolve().parent
 DOWNLOAD_DIR = BASE_DIR / "downloads"
-DEFAULT_PORT = 8765
+DEFAULT_PORT = 8766
 
 HTML = r"""<!doctype html>
 <html lang="zh-Hant">
@@ -778,8 +778,19 @@ def main() -> int:
     args = parser.parse_args()
 
     DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    url = f"http://127.0.0.1:{args.port}/"
+    server = None
+    port = args.port
+    for candidate_port in range(args.port, args.port + 10):
+        try:
+            server = ThreadingHTTPServer(("127.0.0.1", candidate_port), Handler)
+            port = candidate_port
+            break
+        except OSError:
+            print(f"連接埠 {candidate_port} 已被其他程式佔用，改試下一個……")
+    if server is None:
+        print(f"連接埠 {args.port} 到 {args.port + 9} 都被佔用，請先關掉其他本機網頁程式再重試。")
+        return 1
+    url = f"http://127.0.0.1:{port}/"
     print(f"紳士漫畫下載工具已啟動：{url}")
     print("關閉這個視窗或按 Ctrl+C 可停止伺服器。")
     if args.open:

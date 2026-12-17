@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X 圖片影片下載按鈕（Twitter / X）
 // @namespace    wnacg-downloader
-// @version      1.0.0
+// @version      1.0.1
 // @description  在 X（Twitter）貼文的圖片和影片上加「⬇ 下載」按鈕，圖片抓原圖，影片抓最高畫質 MP4
 // @match        *://x.com/*
 // @match        *://twitter.com/*
@@ -81,6 +81,10 @@
       font-size: 13px; font-weight: 800; color: #fff;
       background: rgba(15, 20, 25, .85); box-shadow: 0 4px 14px rgba(0,0,0,.4); }
     .xdl-btn:hover { background: #1d9bf0; }
+    .xdl-bar-btn { display: inline-flex; align-items: center; gap: 4px;
+      padding: 6px 10px; border: 0; border-radius: 999px; cursor: pointer;
+      font-size: 13px; font-weight: 800; color: #1d9bf0; background: transparent; }
+    .xdl-bar-btn:hover { background: rgba(29, 155, 240, .15); }
     .xdl-toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%);
       z-index: 2147483647; padding: 10px 16px; border-radius: 999px; color: #fff;
       background: rgba(15, 20, 25, .95); font: 14px system-ui, sans-serif;
@@ -175,20 +179,44 @@
     container.appendChild(btn);
   }
 
+  function downloadAll(article) {
+    const imgs = [...article.querySelectorAll('[data-testid="tweetPhoto"] img')];
+    const video = article.querySelector('video');
+    if (video) { downloadVideo(article); return; }
+    if (imgs.length === 1) { downloadImage(imgs[0], article, 0); return; }
+    if (imgs.length > 1) {
+      imgs.forEach((img, i) => setTimeout(() => downloadImage(img, article, i), i * 400));
+      return;
+    }
+    toast('這則貼文沒找到圖片或影片。');
+  }
+
   function scan() {
-    document.querySelectorAll('article[data-testid="tweet"]').forEach((article) => {
+    document.querySelectorAll('article[data-testid="tweet"], article').forEach((article) => {
+      if (!article.querySelector('a[href*="/status/"]')) return;
       // 圖片：每張圖一個按鈕
       article.querySelectorAll('[data-testid="tweetPhoto"] img').forEach((img, i) => {
         const box = img.closest('[data-testid="tweetPhoto"]') || img.parentElement;
         if (box) addButton(box, '⬇ 圖片', () => downloadImage(img, article, i));
       });
-      // 影片 / GIF：一個按鈕
+      // 影片 / GIF：一個按鈕（影片縮圖也包在 tweetPhoto 裡，上面已有圖片鈕就不再重疊）
       const video = article.querySelector('video');
       if (video) {
         const box = video.closest('[data-testid="videoPlayer"]')
           || video.closest('div[role="group"]')
           || video.parentElement;
-        if (box) addButton(box, '⬇ 影片', () => downloadVideo(article));
+        if (box && !box.querySelector(':scope > .xdl-btn')) addButton(box, '⬇ 影片', () => downloadVideo(article));
+      }
+      // 保底：在貼文下方按讚／分享那排也加一個「⬇ 下載」鈕，媒體上的按鈕被 X 蓋住時還看得到
+      const bars = [...article.querySelectorAll('div[role="group"]')].filter((g) => g.querySelector('[data-testid="like"], [data-testid="reply"]'));
+      const bar = bars[bars.length - 1];
+      if (bar && !bar.querySelector('.xdl-bar-btn')) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'xdl-bar-btn';
+        btn.textContent = '⬇ 下載';
+        btn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); downloadAll(article); });
+        bar.appendChild(btn);
       }
     });
   }

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         漫畫標記器（射了／不想看）
 // @namespace    manga-marker
-// @version      1.1.0
+// @version      1.2.0
 // @description  在 wnacg / nhentai 列表封面標記「射了」或「不想看」，獨立運作，不連下載器
 // @match        *://*.wnacg.com/*
 // @match        *://nhentai.net/*
@@ -83,6 +83,12 @@
     #manga-marker-panel .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
     #manga-marker-panel .row button { padding: 8px 13px; font-size: 13px; }
     #manga-marker-panel .secondary { background: #1f352c; border: 1px solid #2f5d4a; }
+    #manga-marker-detail { position: fixed; right: 18px; top: 76px; z-index: 2147483647;
+      border: 0; border-radius: 999px; padding: 10px 16px; cursor: pointer;
+      font: 800 14px/1.5 "Microsoft JhengHei", system-ui, sans-serif; color: #fff;
+      background: rgba(20, 14, 28, .88); box-shadow: 0 10px 28px rgba(0,0,0,.4); }
+    #manga-marker-detail.done { background: #16a34a; }
+    #manga-marker-detail.skip { background: #57534e; }
   `;
   document.head.appendChild(style);
 
@@ -98,6 +104,17 @@
     }
   }
 
+  function renderDetailButton() {
+    const btn = document.getElementById('manga-marker-detail');
+    if (!btn) return;
+    const key = btn.dataset.key;
+    const state = loadMarks()[key] || '';
+    btn.className = state || '';
+    btn.id = 'manga-marker-detail';
+    btn.textContent = state ? STATES[state].label : '＋ 標記這本';
+    btn.title = state ? `目前：${STATES[state].label}，點一下切換` : '點一下標記為「射了」';
+  }
+
   function cycleMark(key, badge, img) {
     const marks = loadMarks();
     const current = marks[key] || '';
@@ -110,7 +127,22 @@
       const anchor = item.closest('a');
       applyBadge(item, anchor ? anchor.querySelector('img') : null, next);
     });
+    renderDetailButton();
     renderPanel();
+  }
+
+  // 相簿內頁：網址本身就是相簿連結，右上角放一個固定標記按鈕，
+  // 不用回列表頁也能直接標這本。
+  function setupDetailButton() {
+    const key = albumKey(location.href);
+    if (!key || document.getElementById('manga-marker-detail')) return;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.id = 'manga-marker-detail';
+    btn.dataset.key = key;
+    btn.addEventListener('click', () => cycleMark(key, null, null));
+    document.body.appendChild(btn);
+    renderDetailButton();
   }
 
   function scan() {
@@ -278,5 +310,6 @@
   observer.observe(document.body, { childList: true, subtree: true });
 
   scan();
+  setupDetailButton();
   renderPanel();
 })();
